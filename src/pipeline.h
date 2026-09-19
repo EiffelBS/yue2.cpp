@@ -29,6 +29,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -62,6 +63,13 @@ struct Yue2Pipeline {
     Yue2PipelineParams        params;
     std::vector<AdapterEntry> adapters;          // the adapter directory, scanned at configure
     DebugDumper               dumper;
+
+    // OPTIONAL progress hook, called from pipeline_generate at coarse stage
+    // granularity - the same integration surface the minimaxmusic fork uses.
+    // Stages: "abc" (symbolic planner), "ar" (semantic token stream), "nar"
+    // (ODE steps), "vae" (decode tiles). done/total are stage-local; the
+    // engine maps them onto its global 0..100 band.
+    std::function<void(int done, int total, const char * label)> progress;
 
     // The cache, bound at configure to its config with the context override
     // and to the shared backend, held for the process lifetime
@@ -229,7 +237,7 @@ static bool pipeline_decode(Yue2Pipeline *       p,
     int max_T_audio = T_lat * YUE2_HOP;
     audio->assign((size_t) 2 * max_T_audio, 0.0f);
     *T_audio = vae_ggml_decode_tiled(vae, latents, T_lat, audio->data(), max_T_audio, p->params.vae_core,
-                                     p->params.vae_halo, cancelled, cancel_data);
+                                     p->params.vae_halo, cancelled, cancel_data, p->progress ? &p->progress : nullptr);
     if (*T_audio < 0) {
         return false;
     }
@@ -402,7 +410,7 @@ static bool pipeline_continue_codes(Yue2Pipeline *           p,
     }
     std::vector<Yue2Generation> drawn;
     if (!yue2_generate(lm, &p->kv, prefixes, negatives, guidance, sampling, r.lm_seed, YUE2_PHASE_SEMANTIC, &drawn,
-                       error, cancelled, cancel_data)) {
+                       error, cancelled, cancel_data, p->progress ? &p->progress : nullptr)) {
         return false;
     }
     codes->tokens = section;
@@ -493,7 +501,7 @@ static bool pipeline_generate(Yue2Pipeline *          p,
         std::vector<int>            open = yue2_build_prompt_ids(encode, cot, r.style, r.lyrics, nullptr);
         std::vector<Yue2Generation> plans;
         if (!yue2_generate(lm, &p->kv, std::vector<std::vector<int>>(B, open), {}, 1.0f, r.abc_sampling, r.lm_seed,
-                           YUE2_PHASE_ABC, &plans, error, cancelled, cancel_data)) {
+                           YUE2_PHASE_ABC, &plans, error, cancelled, cancel_data, p->progress ? &p->progress : nullptr)) {
             return false;
         }
         for (int i = 0; i < B; i++) {
@@ -549,7 +557,7 @@ static bool pipeline_generate(Yue2Pipeline *          p,
             }
         }
         if (!yue2_generate(lm, &p->kv, prefixes, negatives, guidance, semantic, r.lm_seed, YUE2_PHASE_SEMANTIC, &codes,
-                           error, cancelled, cancel_data)) {
+                           error, cancelled, cancel_data, p->progress ? &p->progress : nullptr)) {
             return false;
         }
     }
@@ -672,7 +680,8 @@ static bool pipeline_generate(Yue2Pipeline *          p,
                        (*songs)[(size_t) i * M + j].latents.data() + (size_t) start * YUE2_LATENT_DIM,
                        span * sizeof(float));
             }
-            if (!nar_solve(nar, &p->kv, block.data(), frames, M, ar_len, i, r.steps, dbg, cancelled, cancel_data)) {
+            if (!nar_solve(nar, &p->kv, block.data(), frames, M, ar_len, i, r.steps, dbg, cancelled, cancel_data,
+                           p->progress ? &p->progress : nullptr)) {
                 return false;
             }
             for (int j = 0; j < M; j++) {
